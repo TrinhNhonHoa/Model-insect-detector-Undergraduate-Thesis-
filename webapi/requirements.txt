@@ -1,0 +1,7 @@
+ultralytics
+fastapi
+uvicorn
+python-multipart
+pillow
+torch
+torchvision

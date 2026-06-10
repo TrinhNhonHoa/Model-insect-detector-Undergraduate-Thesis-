@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Insect Detector · YOLOv11</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="logo">🪲</span>
+      <h1>Insect Detector</h1>
+      <span class="sub">YOLOv11 • Realtime + Upload</span>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <section class="controls card">
+      <div class="row">
+        <label class="file">
+          <input id="file" type="file" accept="image/*" />
+          <span>📁 Chọn ảnh</span>
+        </label>
+
+        <div class="btn-group">
+          <button class="btn" id="openCam">📷 Mở camera</button>
+          <button class="btn" id="startLive" disabled>▶️ Live</button>
+          <button class="btn" id="stopLive" disabled>⏹️ Dừng</button>
+          <button class="btn" id="stopCam" disabled>🛑 Tắt camera</button>
+        </div>
+
+        <div class="kv">
+          <label>conf</label>
+          <input id="conf" type="number" min="0" max="1" step="0.01" value="0.35" />
+        </div>
+        <div class="kv">
+          <label>iou</label>
+          <input id="iou" type="number" min="0" max="1" step="0.01" value="0.50" />
+        </div>
+        <div class="kv">
+          <label>imgsz</label>
+          <input id="imgsz" type="number" min="256" max="1280" step="32" value="640" />
+        </div>
+        <div class="kv">
+          <label>chu kỳ (ms)</label>
+          <input id="period" type="number" min="150" step="50" value="400" />
+        </div>
+
+        <button class="btn primary" id="detectOnce">🔍 Nhận diện ảnh</button>
+      </div>
+      <p class="muted">Realtime dùng camera (gửi khung hình định kỳ tới API) • Upload ảnh vẫn dùng API trả ảnh đã vẽ.</p>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h3>🖼️ Nguồn</h3>
+        <video id="video" autoplay playsinline class="media" style="display:none"></video>
+        <img id="imgPreview" class="media" alt="Xem trước ảnh" style="display:none" />
+        <canvas id="canvasSrc" style="display:none"></canvas>
+      </div>
+
+      <div class="card">
+        <h3>📊 Kết quả</h3>
+        <!-- Với realtime: vẽ lên canvasOut; với upload: hiển thị resultImg -->
+        <canvas id="canvasOut" class="media"></canvas>
+        <img id="resultImg" class="media" alt="Ảnh kết quả" style="display:none" />
+        <details class="json-box">
+          <summary>JSON detections</summary>
+          <pre id="jsonOut"></pre>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <span class="muted">© 2025 · Demo YOLOv11 · Insect Detector</span>
+  </footer>
+
+  <script>
+    // ====== DOM ======
+    const $ = (id) => document.getElementById(id);
+    const file = $('file');
+    const openCam = $('openCam');
+    const startLive = $('startLive');
+    const stopLive = $('stopLive');
+    const stopCam = $('stopCam');
+    const detectOnce = $('detectOnce');
+
+    const video = $('video');
+    const canvasSrc = $('canvasSrc');  // khung hình nguồn hiện tại
+    const canvasOut = $('canvasOut');  // khung kết quả (realtime)
+    const imgPreview = $('imgPreview'); // xem trước ảnh upload
+    const resultImg = $('resultImg');   // ảnh kết quả khi upload
+    const jsonOut = $('jsonOut');
+
+    const conf = $('conf');
+    const iou  = $('iou');
+    const imgsz= $('imgsz');
+    const period = $('period');
+
+    let stream = null;
+    let timer = null;
+    let lastBlob = null; // ảnh tĩnh (upload)
+
+    // ====== Helpers ======
+    function clearSource() {
+      video.style.display = 'none';
+      imgPreview.style.display = 'none';
+      canvasSrc.style.display = 'none';
+    }
+    function drawFromVideo() {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (!w || !h) return {w:0,h:0};
+      canvasSrc.width = w; canvasSrc.height = h;
+      const ctx = canvasSrc.getContext('2d');
+      ctx.drawImage(video, 0, 0, w, h);
+      canvasSrc.style.display = 'block';
+      return {w, h};
+    }
+    function drawFromImage(img) {
+      const w = img.naturalWidth, h = img.naturalHeight;
+      canvasSrc.width = w; canvasSrc.height = h;
+      const ctx = canvasSrc.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      canvasSrc.style.display = 'block';
+      return {w, h};
+    }
+
+    // ---- Helpers để lấy tên lớp & score từ nhiều kiểu JSON khác nhau ----
+    function getDetName(d) {
+      const nameKeys = ['cls_name', 'name', 'class_name', 'label', 'cls', 'category'];
+      for (const k of nameKeys) {
+        if (d[k] !== undefined && d[k] !== null && String(d[k]).trim() !== '') {
+          return String(d[k]);
+        }
+      }
+      return 'Unknown';
+    }
+    function getDetScore(d) {
+      const scoreKeys = ['conf', 'confidence', 'score', 'prob', 'probability'];
+      for (const k of scoreKeys) {
+        if (d[k] !== undefined && d[k] !== null) {
+          const v = parseFloat(d[k]);
+          if (Number.isFinite(v)) return v;
+        }
+      }
+      return null; // không in %
+    }
+
+    // VẼ BOUNDING BOX + NHÃN
+    function drawDetectionsOn(canvas, w, h, dets) {
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      // nền = frame nguồn
+      ctx.drawImage(canvasSrc, 0, 0);
+      const lw = Math.max(2, Math.round(Math.min(w,h)/400));
+      const fs = Math.max(12, Math.round(Math.min(w,h)/40));
+      ctx.lineWidth = lw;
+      ctx.font = `${fs}px system-ui, sans-serif`;
+
+      (dets || []).forEach(d => {
+        if (!d || !d.xyxy || d.xyxy.length < 4) return;
+        const [x1,y1,x2,y2] = d.xyxy;
+        const ww = x2-x1, hh = y2-y1;
+
+        const clsName = getDetName(d);
+        const score   = getDetScore(d);
+
+        ctx.strokeStyle = '#2563eb';
+        ctx.fillStyle = 'rgba(37,99,235,0.20)';
+        ctx.beginPath(); ctx.rect(x1, y1, ww, hh); ctx.stroke(); ctx.fill();
+
+        let label = clsName;
+        if (score !== null) {
+          label += ` ${(score * 100).toFixed(1)}%`;
+        }
+        const tw = ctx.measureText(label).width + 8;
+        const th = fs + 6;
+        const ly = Math.max(0, y1 - th);
+        ctx.fillStyle = '#2563eb'; ctx.fillRect(x1, ly, tw, th);
+        ctx.fillStyle = '#fff'; ctx.fillText(label, x1 + 4, ly + th - 6);
+      });
+    }
+
+    async function callJSON(blob) {
+      const fd = new FormData();
+      fd.append('file', blob, 'frame.png');
+      fd.append('conf', conf.value);
+      fd.append('iou', iou.value);
+      fd.append('imgsz', imgsz.value);
+      const res = await fetch('/predict/json', { method: 'POST', body: fd });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.json();
+    }
+
+    // ====== Upload ảnh (nhận diện 1 lần) ======
+    file.onchange = async (e) => {
+      // reset
+      jsonOut.textContent = '';
+      clearSource();
+      resultImg.style.display = 'none';
+      if (timer) { clearInterval(timer); timer = null; }
+      if (stream) { stream.getTracks().forEach(t=>t.stop()); stream=null; stopCam.disabled = true; }
+
+      const f = e.target.files[0];
+      if (!f) return;
+      lastBlob = f;
+
+      const url = URL.createObjectURL(f);
+      imgPreview.src = url;
+      imgPreview.style.display = 'block';
+      imgPreview.onload = () => drawFromImage(imgPreview);
+
+      startLive.disabled = true;
+      stopLive.disabled = true;
+    };
+
+    detectOnce.onclick = async () => {
+      if (!lastBlob && !video.srcObject) return alert('Hãy chọn ảnh hoặc bật camera.');
+      // Nếu có ảnh tĩnh → dùng /predict/image để nhận ảnh đã vẽ
+      if (lastBlob) {
+        const fd = new FormData();
+        fd.append('file', lastBlob, 'input.png');
+        fd.append('conf', conf.value);
+        fd.append('iou', iou.value);
+        fd.append('imgsz', imgsz.value);
+        const res = await fetch('/predict/image', { method: 'POST', body: fd });
+        const ct = res.headers.get('content-type') || '';
+        if (ct.includes('image/')) {
+          const blob = await res.blob();
+          resultImg.src = URL.createObjectURL(blob);
+          resultImg.style.display = 'block';
+          jsonOut.textContent = '';
+        } else {
+          const json = await res.json();
+          jsonOut.textContent = JSON.stringify(json, null, 2);
+        }
+        return;
+      }
+      // Nếu đang bật camera mà muốn 1 lần
+      const {w,h} = drawFromVideo();
+      const blob = await new Promise(r => canvasSrc.toBlob(b => r(b), 'image/png', 0.92));
+      const json = await callJSON(blob);
+      drawDetectionsOn(canvasOut, w, h, json.detections || []);
+      jsonOut.textContent = JSON.stringify(json, null, 2);
+    };
+
+    // ====== Camera + Realtime ======
+    openCam.onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+        video.srcObject = stream;
+        clearSource();
+        video.style.display = 'block';
+        lastBlob = null; file.value = '';
+        startLive.disabled = false;
+        stopCam.disabled = false;
+        resultImg.style.display = 'none';
+        jsonOut.textContent = '';
+      } catch (e) {
+        alert('Không mở được camera: ' + e.message);
+      }
+    };
+
+    startLive.onclick = () => {
+      if (!stream) return;
+      startLive.disabled = true;
+      stopLive.disabled = false;
+      const interval = Math.max(150, parseInt(period.value || '400', 10));
+      timer = setInterval(async () => {
+        const {w,h} = drawFromVideo();
+        if (!w || !h) return;
+        const blob = await new Promise(r => canvasSrc.toBlob(b => r(b), 'image/png', 0.92));
+        try {
+          const json = await callJSON(blob);
+          drawDetectionsOn(canvasOut, w, h, json.detections || []);
+          jsonOut.textContent = JSON.stringify(json, null, 2);
+        } catch (err) {
+          console.error(err);
+          jsonOut.textContent = 'Lỗi API: ' + err.message;
+        }
+      }, interval);
+    };
+
+    stopLive.onclick = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      startLive.disabled = false;
+      stopLive.disabled = true;
+    };
+
+    stopCam.onclick = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (stream) { stream.getTracks().forEach(t=>t.stop()); stream=null; }
+      video.srcObject = null;
+      startLive.disabled = true;
+      stopLive.disabled = true;
+      stopCam.disabled = true;
+    };
+  </script>
+</body>
+</html>
